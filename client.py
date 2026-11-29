@@ -1,8 +1,11 @@
 import json
 import socket
 import time
+from threading import Event
 
 import pygame
+
+from network_impairment import OutgoingPackets, parse_impairment_args
 
 SERVER_ADDRESS = ("127.0.0.1", 5000)
 WINDOW_SIZE = (640, 480)
@@ -16,10 +19,6 @@ DIRECTIONS = {
     pygame.K_d: "right",
 }
 PLAYER_COLORS = {1: (50, 120, 255), 2: (230, 60, 60)}
-
-
-def send_json(client, message):
-    client.sendto(json.dumps(message).encode("utf-8"), SERVER_ADDRESS)
 
 
 def receive_json(client):
@@ -62,7 +61,7 @@ def receive_messages(client, player_id, players, tick):
     return player_id, players, tick, status, False
 
 
-def handle_events(client, player_id, sequence):
+def handle_events(outgoing, player_id, sequence):
     running = True
 
     for event in pygame.event.get():
@@ -72,7 +71,7 @@ def handle_events(client, player_id, sequence):
             if event.key == pygame.K_ESCAPE:
                 running = False
             elif player_id is not None and event.key in DIRECTIONS:
-                send_json(client, {
+                outgoing.send_json(SERVER_ADDRESS, {
                     "type": "move",
                     "direction": DIRECTIONS[event.key],
                     "sequence": sequence,
@@ -112,7 +111,7 @@ def render(screen, font, player_id, players, tick, status):
     pygame.display.flip()
 
 
-def run_client():
+def run_client(**impairments):
     pygame.init()
     screen = pygame.display.set_mode(WINDOW_SIZE)
     pygame.display.set_caption("UDP Multiplayer Simulator")
@@ -120,6 +119,7 @@ def run_client():
     clock = pygame.time.Clock()
     client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     client.setblocking(False)
+    outgoing = OutgoingPackets(client, **impairments)
 
     player_id = None
     players = {}
@@ -127,7 +127,7 @@ def run_client():
     sequence = 0
     running = True
     registration_started = time.monotonic()
-    last_registration_send = 0.0
+    last_registration_send = float("-inf")
     registration_allowed = True
     status = "Connecting to server..."
 
@@ -139,7 +139,7 @@ def run_client():
                 and registration_allowed
                 and now - last_registration_send >= 1
             ):
-                send_json(client, {"type": "register"})
+                outgoing.send_json(SERVER_ADDRESS, {"type": "register"})
                 last_registration_send = now
             if (
                 player_id is None
@@ -148,7 +148,10 @@ def run_client():
             ):
                 status = "Server unavailable. Press Escape to exit."
 
-            running, sequence = handle_events(client, player_id, sequence)
+            running, sequence = handle_events(outgoing, player_id, sequence)
+            if not running:
+                break
+            outgoing.send_due()
             player_id, players, tick, new_status, rejected = receive_messages(
                 client, player_id, players, tick
             )
@@ -164,9 +167,24 @@ def run_client():
     except OSError as error:
         print(f"Network error: {error}")
     finally:
-        client.close()
         pygame.quit()
+        try:
+            if last_registration_send != float("-inf") and registration_allowed:
+                # Unsent registration retries must not reach the server after disconnect.
+                outgoing.discard_pending()
+                outgoing.send_json(SERVER_ADDRESS, {"type": "disconnect"})
+                shutdown_wait = Event()
+                while (timeout := outgoing.next_timeout()) is not None:
+                    if timeout:
+                        shutdown_wait.wait(timeout)
+                    outgoing.send_due()
+        except KeyboardInterrupt:
+            pass
+        except OSError as error:
+            print(f"Disconnect failed: {error}")
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":
-    run_client()
+    run_client(**vars(parse_impairment_args()))

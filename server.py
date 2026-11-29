@@ -1,5 +1,8 @@
 import json
+import select
 import socket
+
+from network_impairment import OutgoingPackets, parse_impairment_args
 
 HOST = "127.0.0.1"
 PORT = 5000
@@ -10,23 +13,19 @@ MOVE_DISTANCE = 10
 INITIAL_POSITIONS = {1: [100, 100], 2: [300, 100]}
 
 
-def send_json(server, address, message):
-    server.sendto(json.dumps(message).encode("utf-8"), address)
-
-
-def register_client(server, address, clients, positions, tick):
+def register_client(outgoing, address, clients, positions, tick):
     if address in clients:
         player_id = clients[address]
     elif len(clients) < MAX_CLIENTS:
-        player_id = len(clients) + 1
+        player_id = next(number for number in INITIAL_POSITIONS if number not in clients.values())
         clients[address] = player_id
         print(f"Registered {address} as Player {player_id}")
     else:
-        send_json(server, address, {"type": "server_full", "message": "Server is full."})
+        outgoing.send_json(address, {"type": "server_full", "message": "Server is full."})
         print(f"Rejected {address}: server full")
         return
 
-    send_json(server, address, {
+    outgoing.send_json(address, {
         "type": "registered",
         "player_id": player_id,
         "tick": tick,
@@ -51,63 +50,79 @@ def move_player(player_id, direction, positions):
     ]
 
 
-def broadcast_state(server, clients, positions, tick):
+def broadcast_state(outgoing, clients, positions, tick):
     message = {"type": "state", "tick": tick, "players": positions}
     for address in clients:
-        send_json(server, address, message)
+        outgoing.send_json(address, message)
 
 
-def send_error(server, address, message):
-    send_json(server, address, {"type": "error", "message": message})
+def send_error(outgoing, address, message):
+    outgoing.send_json(address, {"type": "error", "message": message})
 
 
-def run_server():
+def run_server(**impairments):
     clients = {}
     positions = {player_id: position.copy() for player_id, position in INITIAL_POSITIONS.items()}
     last_sequences = {}
     tick = 0
     server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
+    outgoing = OutgoingPackets(server, **impairments)
+
     try:
         server.bind((HOST, PORT))
         print(f"Server listening on {HOST}:{PORT}")
 
         while True:
+            outgoing.send_due()
+            readable, _, _ = select.select([server], [], [], outgoing.next_timeout())
+            if not readable:
+                continue
+
             data, address = server.recvfrom(4096)
             try:
                 message = json.loads(data.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                send_error(server, address, "Malformed JSON.")
+                send_error(outgoing, address, "Malformed JSON.")
                 continue
 
             if not isinstance(message, dict) or not isinstance(message.get("type"), str):
-                send_error(server, address, "Message must be a JSON object with a type.")
+                send_error(outgoing, address, "Message must be a JSON object with a type.")
                 continue
 
             if message["type"] == "register":
-                register_client(server, address, clients, positions, tick)
+                register_client(outgoing, address, clients, positions, tick)
                 continue
 
             if address not in clients:
-                send_error(server, address, "Register before sending commands.")
+                send_error(outgoing, address, "Register before sending commands.")
+                continue
+
+            if message["type"] == "disconnect":
+                player_id = clients.pop(address)
+                last_sequences.pop(player_id, None)
+                positions[player_id] = INITIAL_POSITIONS[player_id].copy()
+                tick += 1
+                print(f"Player {player_id} disconnected; tick {tick}")
+                broadcast_state(outgoing, clients, positions, tick)
                 continue
 
             if message["type"] != "move":
-                send_error(server, address, "Unsupported message type.")
+                send_error(outgoing, address, "Unsupported message type.")
                 continue
 
             direction = message.get("direction")
             sequence = message.get("sequence")
             if direction not in {"up", "down", "left", "right"}:
-                send_error(server, address, "Invalid movement direction.")
+                send_error(outgoing, address, "Invalid movement direction.")
                 continue
             if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
-                send_error(server, address, "Sequence must be a nonnegative integer.")
+                send_error(outgoing, address, "Sequence must be a nonnegative integer.")
                 continue
 
             player_id = clients[address]
             if sequence <= last_sequences.get(player_id, -1):
-                send_json(server, address, {
+                outgoing.send_json(address, {
                     "type": "ignored",
                     "message": "Stale or duplicate sequence.",
                     "tick": tick,
@@ -118,7 +133,7 @@ def run_server():
             move_player(player_id, direction, positions)
             tick += 1
             print(f"Player {player_id} moved {direction}; tick {tick}")
-            broadcast_state(server, clients, positions, tick)
+            broadcast_state(outgoing, clients, positions, tick)
     except KeyboardInterrupt:
         print("\nServer shutting down.")
     finally:
@@ -126,4 +141,4 @@ def run_server():
 
 
 if __name__ == "__main__":
-    run_server()
+    run_server(**vars(parse_impairment_args()))
