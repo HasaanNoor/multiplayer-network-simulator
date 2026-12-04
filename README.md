@@ -31,3 +31,80 @@ delays can keep the process alive after the window closes. When the server
 receives the disconnect, it frees the slot and resets the player's position.
 UDP disconnect messages can be lost, and an abrupt exit can leave a slot
 occupied. Restarting the server reliably resets an experiment.
+
+## Phase 6 experiments
+
+Run the headless suite on macOS or Linux with Python 3.10 or later. It uses the
+standard library and localhost UDP sockets. Each trial starts a fresh server
+on an OS-assigned port and registers two clients before collecting measurements.
+
+```sh
+python3 experiments.py --trials 1 --duration 1.5 --results-dir /tmp/multiplayer-smoke
+python3 experiments.py --trials 3 --duration 20 --results-dir results
+```
+
+The second command is equivalent to running without arguments. It takes about
+ten minutes. Every run replaces the two CSVs in its output directory. Completed
+trials are flushed to disk as the run progresses.
+
+| Scenario | One-way latency (ms) | One-way jitter bound (ms) | One-way loss (%) |
+| --- | ---: | ---: | ---: |
+| Baseline | 0 | 0 | 0 |
+| Low latency | 50 | 0 | 0 |
+| Medium latency | 100 | 0 | 0 |
+| High latency | 200 | 0 | 0 |
+| Low jitter | 100 | 20 | 0 |
+| High jitter | 100 | 50 | 0 |
+| Low packet loss | 0 | 0 | 5 |
+| High packet loss | 0 | 0 | 10 |
+| Combined | 100 | 30 | 5 |
+
+The server and both clients use the same impairment settings with distinct,
+deterministic seeds recorded in the summary. Each player alternates directions
+every 100 ms, with one moving horizontally and the other vertically. Each
+client submits a probe every 200 ms. The runner continues servicing UDP
+through the last response deadline. Seeds reproduce random streams. OS timing
+and packet arrival order can change which datagram gets each random draw.
+
+### Measurement definitions
+
+- **RTT (ms)** measures elapsed monotonic time from ping scheduler submission
+  to the first corresponding pong received before the one-second deadline.
+  Both legs use the outgoing impairment scheduler. The trial reports mean,
+  median, and nearest-rank p95 across both clients.
+- **Observed RTT variation (ms)** is the mean absolute difference between
+  consecutive successful RTTs in probe sequence order, computed within each
+  client and pooled across clients. The configured jitter column is the
+  one-way scheduler's uniform jitter bound in milliseconds.
+- **Round-trip probe failure (%)** is 100 times unanswered probes divided by
+  submitted probes. Scheduler drop counts cover deliberate outgoing datagram
+  drops at each endpoint over the whole trial, including registration traffic.
+- **Movement response (ms)** is the elapsed time from submitting a command to
+  receiving the state broadcast tagged with its player ID and movement sequence,
+  within one second. A matching broadcast counts even if its tick is already
+  older than the client's displayed state. Confirmation rate is the percentage
+  of submitted moves observed this way. Loss, reordering, and stale-command
+  rejection can all affect confirmation.
+- **Synchronization error (px)** is the Euclidean distance between the server
+  position and the client-visible position at a common observation time.
+  Every 50 ms, starting 25 ms into the trial, each client contributes a sample
+  for each player. Clients keep only the newest state tick. A local telemetry
+  log records the initial server positions and each authoritative position
+  change on the same host's monotonic clock. The runner looks up the latest
+  server position as of each observation time. The trial mean and maximum pool
+  both observers and both subjects.
+
+`raw_measurements.csv` has a row per probe, movement command, synchronization
+observation, and endpoint drop total. Client IDs identify the observer and
+subject IDs identify the player whose position is compared. Timestamps are
+seconds relative to the measurement start. Probe and movement timestamps mark
+receipt or deadline, with a separate submission timestamp. Synchronization rows
+include both sets of coordinates. Timeout and missing values are blank.
+
+`experiment_summary.csv` has one row per trial with the settings, seeds,
+metrics, and sample counts. Statistics with no samples are blank. Results
+reflect the localhost headless client, including UDP and process scheduling
+overhead. Pygame frame timing is outside the measured path.
+The movement pattern revisits positions every 200 ms, so delayed snapshots
+can show the same coordinates as the server. Read position error alongside
+movement response time when interpreting these trials.

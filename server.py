@@ -1,6 +1,7 @@
 import json
 import select
 import socket
+import time
 
 from network_impairment import OutgoingPackets, parse_impairment_args
 
@@ -50,8 +51,10 @@ def move_player(player_id, direction, positions):
     ]
 
 
-def broadcast_state(outgoing, clients, positions, tick):
+def broadcast_state(outgoing, clients, positions, tick, movement=None):
     message = {"type": "state", "tick": tick, "players": positions}
+    if movement is not None:
+        message["movement"] = movement
     for address in clients:
         outgoing.send_json(address, message)
 
@@ -60,7 +63,7 @@ def send_error(outgoing, address, message):
     outgoing.send_json(address, {"type": "error", "message": message})
 
 
-def run_server(**impairments):
+def run_server(port=PORT, observe=None, **impairments):
     clients = {}
     positions = {player_id: position.copy() for player_id, position in INITIAL_POSITIONS.items()}
     last_sequences = {}
@@ -70,8 +73,11 @@ def run_server(**impairments):
     outgoing = OutgoingPackets(server, **impairments)
 
     try:
-        server.bind((HOST, PORT))
-        print(f"Server listening on {HOST}:{PORT}")
+        server.bind((HOST, port))
+        bound_port = server.getsockname()[1]
+        print(f"Server listening on {HOST}:{bound_port}")
+        if observe is not None:
+            observe("ready", port=bound_port, timestamp=time.monotonic(), players=positions)
 
         while True:
             outgoing.send_due()
@@ -103,8 +109,18 @@ def run_server(**impairments):
                 last_sequences.pop(player_id, None)
                 positions[player_id] = INITIAL_POSITIONS[player_id].copy()
                 tick += 1
+                if observe is not None:
+                    observe("positions", timestamp=time.monotonic(), players=positions)
                 print(f"Player {player_id} disconnected; tick {tick}")
                 broadcast_state(outgoing, clients, positions, tick)
+                continue
+
+            if message["type"] == "ping":
+                probe = message.get("probe")
+                if type(probe) is int and probe >= 0:
+                    outgoing.send_json(address, {"type": "pong", "probe": probe})
+                else:
+                    send_error(outgoing, address, "Probe must be a nonnegative integer.")
                 continue
 
             if message["type"] != "move":
@@ -131,13 +147,18 @@ def run_server(**impairments):
 
             last_sequences[player_id] = sequence
             move_player(player_id, direction, positions)
+            if observe is not None:
+                observe("positions", timestamp=time.monotonic(), players=positions)
             tick += 1
             print(f"Player {player_id} moved {direction}; tick {tick}")
-            broadcast_state(outgoing, clients, positions, tick)
+            broadcast_state(outgoing, clients, positions, tick,
+                            {"player_id": player_id, "sequence": sequence})
     except KeyboardInterrupt:
         print("\nServer shutting down.")
     finally:
         server.close()
+        if observe is not None:
+            observe("shutdown", timestamp=time.monotonic(), dropped=outgoing.dropped)
 
 
 if __name__ == "__main__":

@@ -42,9 +42,11 @@ class OutgoingPackets:
         self.random = random.Random(seed)
         self.pending = []
         self.order = itertools.count()
+        self.dropped = 0
 
     def send_json(self, address, message):
         if self.random.random() < self.loss_probability:
+            self.dropped += 1
             return
 
         delay = max(0, self.latency + self.random.uniform(-self.jitter, self.jitter))
